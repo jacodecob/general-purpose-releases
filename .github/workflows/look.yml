@@ -1,0 +1,61 @@
+# Looks at General Purpose from outside, every 20 minutes. It goes in jacodecob/general-purpose-releases as
+# .github/workflows/look.yml (docs/studio/safety-net-2026-12-26/turn-on.md in the private repository has the steps).
+# Everyone can read this and its logs, so all it ever learns or prints is "fine" or "not fine".
+name: Look
+on:
+  schedule:
+    # Not at the start of the hour, when GitHub is busiest and drops some.
+    - cron: "7,27,47 * * * *"
+  workflow_dispatch:
+permissions: {}
+concurrency: { group: look, cancel-in-progress: false }
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # What it last wrote an email about, so it writes one when it breaks and one when it's back.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        continue-on-error: true
+        with: { path: look, key: "look-${{ github.run_id }}-${{ github.run_attempt }}", restore-keys: "look-" }
+      - id: look
+        shell: bash
+        env:
+          ADDRESS: ${{ secrets.LOOK_ADDRESS }}
+          KEY: ${{ secrets.LOOK_KEY }}
+          MAIL_KEY: ${{ secrets.MAIL_KEY }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: |
+          set -u
+          mkdir -p look
+          read -r n told 2>/dev/null < look/state || { n=0; told=fine; }
+          # "off" is somebody turning it off on purpose.
+          look() {
+            local said
+            said=$(curl -s --max-time 30 -H "Authorization: Bearer $KEY" "$ADDRESS" 2>/dev/null) || said=
+            case "$said" in fine|off) echo fine ;; "not fine") echo stuck ;; *) echo silent ;; esac
+          }
+          now=$(look)
+          # One slow answer isn't news.
+          if [ "$now" != fine ]; then sleep "${WAIT:-240}"; now=$(look); fi
+          [ "$now" = fine ] && echo "fine" || echo "not fine"
+          next=down; [ "$now" = fine ] && next=fine
+          [ "$next" = "$told" ] && exit 0
+          after="You'll get one more email when it's working again."
+          case "$now" in
+            fine) subject="General Purpose is working again"; text="The server answers and is doing its work." ;;
+            stuck) subject="General Purpose isn't doing its work"; text="The server answers, but what sends reminders and starts routines has stopped, or something broke that it couldn't tell you about. $after" ;;
+            *) subject="General Purpose isn't answering"; text="The server didn't answer, twice in a row. Chat, reminders and alerts may not work until it does. https://status.convex.dev says whether it's Convex. $after" ;;
+          esac
+          n=$((n + 1))
+          # The same number again is the same email, so one that went out before this could be written down isn't sent twice.
+          status=$(jq -n --arg to "$MAIL_TO" --arg subject "$subject" --arg text "$text" '{from: "General Purpose <status@generalpurpose.work>", to: [$to], subject: $subject, text: $text}' |
+            curl -s --max-time 30 --retry 3 -o /dev/null -w '%{http_code}' -X POST "${MAIL_AT:-https://api.resend.com/emails}" \
+              -H "Authorization: Bearer $MAIL_KEY" -H "Content-Type: application/json" -H "Idempotency-Key: look-$n-$next" --data-binary @-)
+          # Not sent: this run fails, which GitHub tells by itself, and the next one tries again.
+          case "$status" in 200|409) ;; *) echo "The email didn't go"; exit 1 ;; esac
+          echo "$n $next" > look/state
+          echo "changed=yes" >> "$GITHUB_OUTPUT"
+      - if: steps.look.outputs.changed == 'yes'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: { path: look, key: "look-${{ github.run_id }}-${{ github.run_attempt }}" }
